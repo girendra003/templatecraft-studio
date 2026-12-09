@@ -256,44 +256,90 @@ def apply_static_text_edits(
     current_items: List[Dict[str, Any]],
     next_items: List[Dict[str, Any]],
 ) -> bytes:
-    """Replace changed hard-coded text while preserving its detected appearance."""
+    """Replace changed hard-coded text, remove deleted lines, and insert newly added lines."""
     current_by_id = {item.get("id"): item for item in current_items}
     changed = [item for item in next_items if item.get("id") in current_by_id and item.get("text") != current_by_id[item.get("id")].get("text")]
-    if not changed:
+    added = [item for item in next_items if item.get("id") not in current_by_id and str(item.get("text", "")).strip()]
+    if not changed and not added:
         return pdf_bytes
 
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    by_page: Dict[int, List[Dict[str, Any]]] = {}
+    changed_by_page: Dict[int, List[Dict[str, Any]]] = {}
     for item in changed:
-        by_page.setdefault(int(item.get("page_no", 1)) - 1, []).append(item)
+        changed_by_page.setdefault(int(item.get("page_no", 1)) - 1, []).append(item)
 
-    for page_index, page_items in by_page.items():
+    added_by_page: Dict[int, List[Dict[str, Any]]] = {}
+    for item in added:
+        added_by_page.setdefault(int(item.get("page_no", 1)) - 1, []).append(item)
+
+    for page_index in sorted(set(changed_by_page.keys()) | set(added_by_page.keys())):
         if page_index < 0 or page_index >= len(doc):
             continue
         page = doc[page_index]
-        for item in page_items:
-            page.add_redact_annot(fitz.Rect(item["bbox"]), fill=None, cross_out=False)
-        page.apply_redactions(
-            images=fitz.PDF_REDACT_IMAGE_NONE,
-            graphics=fitz.PDF_REDACT_LINE_ART_NONE,
-            text=fitz.PDF_REDACT_TEXT_REMOVE,
-        )
-        for item in page_items:
+        page_changed = changed_by_page.get(page_index, [])
+        if page_changed:
+            for item in page_changed:
+                page.add_redact_annot(fitz.Rect(item["bbox"]), fill=None, cross_out=False)
+            page.apply_redactions(
+                images=fitz.PDF_REDACT_IMAGE_NONE,
+                graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                text=fitz.PDF_REDACT_TEXT_REMOVE,
+            )
+            for item in page_changed:
+                text = str(item.get("text", ""))
+                if not text:
+                    continue
+                rect = fitz.Rect(item["bbox"])
+                original_size = float(item.get("font_size") or 8)
+                fontname = item.get("pdf_font", "helv")
+                text_width = fitz.get_text_length(text, fontname=fontname, fontsize=original_size)
+                available_width = max(1.0, rect.width)
+                size = max(4.0, min(original_size, original_size * available_width / max(1.0, text_width)))
+                page.insert_text(
+                    fitz.Point(rect.x0, rect.y1 - max(1.0, size * 0.12)),
+                    text,
+                    fontsize=size,
+                    fontname=fontname,
+                    color=_color_tuple(item.get("font_color", "#000000")),
+                    overlay=True,
+                )
+
+        for item in added_by_page.get(page_index, []):
+            kind = item.get("kind", "text")
+            rect = fitz.Rect(item["bbox"])
+            color = _color_tuple(item.get("font_color", "#000000"))
+            stroke_w = float(item.get("stroke_width") or 1.0)
+            if kind == "line":
+                page.draw_line(
+                    fitz.Point(rect.x0, rect.y0),
+                    fitz.Point(rect.x1, rect.y1),
+                    color=color,
+                    width=stroke_w,
+                    overlay=True,
+                )
+                continue
+            if kind == "rect":
+                fill_hex = item.get("fill_color")
+                fill_col = _color_tuple(fill_hex) if fill_hex else None
+                page.draw_rect(
+                    rect,
+                    color=None if fill_col and stroke_w == 0 else color,
+                    fill=fill_col,
+                    width=stroke_w,
+                    overlay=True,
+                )
+                continue
             text = str(item.get("text", ""))
             if not text:
                 continue
-            rect = fitz.Rect(item["bbox"])
-            original_size = float(item.get("font_size") or 8)
+            size = float(item.get("font_size") or 10)
             fontname = item.get("pdf_font", "helv")
-            text_width = fitz.get_text_length(text, fontname=fontname, fontsize=original_size)
-            available_width = max(1.0, rect.width)
-            size = max(4.0, min(original_size, original_size * available_width / max(1.0, text_width)))
             page.insert_text(
-                fitz.Point(rect.x0, rect.y1 - max(1.0, size * 0.12)),
+                fitz.Point(rect.x0, rect.y0 + size),
                 text,
                 fontsize=size,
                 fontname=fontname,
-                color=_color_tuple(item.get("font_color", "#000000")),
+                color=color,
                 overlay=True,
             )
 
@@ -335,8 +381,12 @@ def build_acroform_template(blank_pdf_bytes: bytes, fields_def: List[Dict[str, A
             w.field_value = "Off"
         else:
             w.field_type = fitz.PDF_WIDGET_TYPE_TEXT
-            if f.get("type") == "textarea":
+            if f.get("type") == "textarea" or f.get("text_wrap"):
                 w.field_flags = fitz.PDF_TX_FIELD_IS_MULTILINE
+            box_count = int(f.get("box_count") or 0)
+            if box_count > 1:
+                w.field_flags |= fitz.PDF_TX_FIELD_IS_COMB
+                w.text_maxlen = box_count
             w.text_fontsize = f.get("font_size", 8) or 8
             w.text_font = f.get("widget_font", "Helv")
             w.text_color = _color_tuple(f.get("font_color", "#000000"))
@@ -489,15 +539,57 @@ def fill_template_pdf(
                         fontsize = style.get("font_size", 8) or 8
                         fontname = style.get("pdf_font", "helv")
                         fontcolor = _color_tuple(style.get("font_color", "#000000"))
+                        text_align = str(style.get("text_align") or "left").lower()
+                        text_wrap = bool(style.get("text_wrap")) or bool(w.field_flags & fitz.PDF_TX_FIELD_IS_MULTILINE)
+                        align_map = {
+                            "left": fitz.TEXT_ALIGN_LEFT,
+                            "center": fitz.TEXT_ALIGN_CENTER,
+                            "right": fitz.TEXT_ALIGN_RIGHT,
+                        }
+                        align_const = align_map.get(text_align, fitz.TEXT_ALIGN_LEFT)
                         val_str = str(val)
-                        if "\n" in val_str:
+
+                        def _aligned_x(line_text: str) -> float:
+                            if text_align == "left":
+                                return rect.x0 + 3
+                            tw = fitz.get_text_length(line_text, fontname=fontname, fontsize=fontsize)
+                            if text_align == "center":
+                                return max(rect.x0 + 1, rect.x0 + (rect.width - tw) / 2)
+                            return max(rect.x0 + 1, rect.x1 - tw - 3)
+
+                        if int(style.get("box_count") or 0) > 1:
+                            box_count = int(style["box_count"])
+                            cell_w = rect.width / box_count
+                            text_y = rect.y0 + fontsize + (rect.height - fontsize) / 2 - 1
+                            for idx, ch in enumerate(val_str[:box_count]):
+                                cw = fitz.get_text_length(ch, fontname=fontname, fontsize=fontsize)
+                                cx = rect.x0 + (idx * cell_w) + (cell_w - cw) / 2
+                                page.insert_text(
+                                    fitz.Point(cx, text_y),
+                                    ch,
+                                    fontsize=fontsize,
+                                    fontname=fontname,
+                                    color=fontcolor
+                                )
+                        elif text_wrap:
+                            box = fitz.Rect(rect.x0 + 2, rect.y0 + 2, rect.x1 - 2, rect.y1 - 2)
+                            if box.width > 2 and box.height > 2:
+                                page.insert_textbox(
+                                    box,
+                                    val_str,
+                                    fontsize=fontsize,
+                                    fontname=fontname,
+                                    color=fontcolor,
+                                    align=align_const,
+                                )
+                        elif "\n" in val_str:
                             lines = val_str.split("\n")
                             line_h = fontsize + 1.2
                             total_h = len(lines) * line_h
                             start_y = rect.y0 + (rect.height - total_h) / 2 + fontsize
                             for idx, line in enumerate(lines):
                                 page.insert_text(
-                                    fitz.Point(rect.x0 + 3, start_y + (idx * line_h)),
+                                    fitz.Point(_aligned_x(line), start_y + (idx * line_h)),
                                     line,
                                     fontsize=fontsize,
                                     fontname=fontname,
@@ -506,7 +598,7 @@ def fill_template_pdf(
                         else:
                             text_y = rect.y0 + fontsize + (rect.height - fontsize) / 2 - 1
                             page.insert_text(
-                                fitz.Point(rect.x0 + 3, text_y),
+                                fitz.Point(_aligned_x(val_str), text_y),
                                 val_str,
                                 fontsize=fontsize,
                                 fontname=fontname,

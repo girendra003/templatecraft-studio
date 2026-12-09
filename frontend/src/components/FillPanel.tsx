@@ -17,7 +17,12 @@ export function FillPanel(props: Props) {
   const [matchSourceFormat, setMatchSourceFormat] = useState(true);
   const [running, setRunning] = useState(false);
   useEffect(() => setValues(props.sampleData), [props.sampleData]);
-  const fillable = props.fields.filter((field) => !['image', 'signature'].includes(field.type));
+  const seenKeys = new Set<string>();
+  const fillable = props.fields.filter((field) => {
+    if (['image', 'signature'].includes(field.type) || seenKeys.has(field.key)) return false;
+    seenKeys.add(field.key);
+    return true;
+  });
   const run = async () => {
     setRunning(true);
     try {

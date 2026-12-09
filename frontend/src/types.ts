@@ -12,6 +12,9 @@ export interface DocumentText {
   font_style?: string;
   font_color?: string;
   pdf_font?: string;
+  kind?: 'text' | 'line' | 'rect';
+  stroke_width?: number;
+  fill_color?: string;
 }
 
 export interface TemplateField {
@@ -34,6 +37,9 @@ export interface TemplateField {
   widget_font?: string;
   font_detected?: boolean;
   font_match_note?: string;
+  text_align?: 'left' | 'center' | 'right';
+  text_wrap?: boolean;
+  box_count?: number | null;
 }
 
 export interface SignzyField {

@@ -153,15 +153,15 @@ export default function App() {
     if (!history.dirty) { if (!silent) notify('All changes are already saved.'); return true; }
     setSaving(true);
     const task = (async () => {
-    try {
-      const result = await api.saveWorkspace(document.session_id, history.fields, history.staticTexts, history.stamps);
-      history.markSaved(result.fields, result.static_texts, result.stamp_placements);
-      setStampBasePages(result.pages_base_previews_base64);
-      setDocument((current) => current ? { ...current, fields: result.fields, static_texts: result.static_texts, stamp_placements: result.stamp_placements, pages_base_previews_base64: result.pages_base_previews_base64, total_fields: result.total_fields, signzy_schema: result.signzy_schema, sample_data: result.sample_data, pages_previews_base64: result.pages_previews_base64, pages_visual_maps_base64: result.pages_visual_maps_base64 } : current);
-      if (!silent) notify('Template changes saved.', 'success');
-      return true;
-    } catch (error) { notify(error instanceof Error ? error.message : 'Save failed', 'error'); return false; }
-    finally { setSaving(false); saveInFlight.current = null; }
+      try {
+        const result = await api.saveWorkspace(document.session_id, history.fields, history.staticTexts, history.stamps);
+        history.markSaved(result.fields, result.static_texts, result.stamp_placements);
+        setStampBasePages(result.pages_base_previews_base64);
+        setDocument((current) => current ? { ...current, fields: result.fields, static_texts: result.static_texts, stamp_placements: result.stamp_placements, pages_base_previews_base64: result.pages_base_previews_base64, total_fields: result.total_fields, signzy_schema: result.signzy_schema, sample_data: result.sample_data, pages_previews_base64: result.pages_previews_base64, pages_visual_maps_base64: result.pages_visual_maps_base64 } : current);
+        if (!silent) notify('Template changes saved.', 'success');
+        return true;
+      } catch (error) { notify(error instanceof Error ? error.message : 'Save failed', 'error'); return false; }
+      finally { setSaving(false); saveInFlight.current = null; }
     })();
     saveInFlight.current = task;
     return task;
@@ -246,6 +246,69 @@ export default function App() {
   };
 
   const updateField = (index: number, patch: Partial<TemplateField>) => history.applyFields((fields) => fields.map((field, itemIndex) => itemIndex === index ? { ...field, ...patch, label: patch.label || patch.key || field.label } : field));
+  const splitField = (index: number, count: number, gap: number) => {
+    const source = history.fields[index];
+    if (!source || count < 2) return;
+    const [x0, y0, x1, y1] = source.bbox;
+    const totalWidth = x1 - x0;
+    const boxWidth = (totalWidth - gap * (count - 1)) / count;
+    if (boxWidth < 4) {
+      notify('Field is too narrow to split into that many boxes.', 'error');
+      return;
+    }
+    const used = new Set(history.fields.filter((_, i) => i !== index).map((f) => f.key.toLowerCase()));
+    const created: TemplateField[] = [];
+    for (let i = 0; i < count; i++) {
+      let key = `${source.key}_${i + 1}`;
+      let suffix = 1;
+      while (used.has(key.toLowerCase())) { key = `${source.key}_${i + 1}_${suffix++}`; }
+      used.add(key.toLowerCase());
+      const bx0 = Math.round((x0 + i * (boxWidth + gap)) * 10) / 10;
+      const bx1 = Math.round((bx0 + boxWidth) * 10) / 10;
+      created.push({
+        ...source,
+        key,
+        label: `${source.label || source.key} ${i + 1}`,
+        bbox: [bx0, y0, bx1, y1],
+        width: Math.round((bx1 - bx0) * 10) / 10,
+        height: Math.round((y1 - y0) * 10) / 10,
+        text_align: source.text_align || 'center',
+      });
+    }
+    history.applyFields((fields) => [...fields.slice(0, index), ...created, ...fields.slice(index + 1)]);
+    setSelectedKey(created[0].key);
+    notify(`Split “${source.label || source.key}” into ${count} character boxes.`, 'success');
+  };
+  const repeatField = (index: number, count: number, gap: number) => {
+    const source = history.fields[index];
+    if (!source || count < 2) return;
+    const [x0, y0, x1, y1] = source.bbox;
+    const w = x1 - x0;
+    const baseKey = source.key.replace(/_\d+$/, '');
+    const baseLabel = (source.label || source.key).replace(/\s*\d+$/, '');
+    const used = new Set(history.fields.map((f) => f.key.toLowerCase()));
+    const created: TemplateField[] = [];
+    for (let i = 1; i < count; i++) {
+      let key = `${baseKey}_${i + 1}`;
+      let suffix = 1;
+      while (used.has(key.toLowerCase())) { key = `${baseKey}_${i + 1}_${suffix++}`; }
+      used.add(key.toLowerCase());
+      const bx0 = Math.min(612 - w, Math.round((x0 + i * (w + gap)) * 10) / 10);
+      const bx1 = Math.round((bx0 + w) * 10) / 10;
+      created.push({
+        ...source,
+        key,
+        label: `${baseLabel} ${i + 1}`,
+        bbox: [bx0, y0, bx1, y1],
+        width: Math.round((bx1 - bx0) * 10) / 10,
+        height: Math.round((y1 - y0) * 10) / 10,
+        text_align: source.text_align || 'center',
+      });
+    }
+    history.applyFields((fields) => [...fields.slice(0, index + 1), ...created, ...fields.slice(index + 1)]);
+    setSelectedKey(created[created.length - 1].key);
+    notify(`Created ${count - 1} more same-width boxes next to “${source.label || source.key}”.`, 'success');
+  };
   const deleteField = (index: number) => {
     const field = history.fields[index];
     if (!window.confirm(`Delete “${field.label || field.key}”? You can undo this change.`)) return;
@@ -280,6 +343,44 @@ export default function App() {
   };
 
   const updateDocumentText = (id: string, text: string) => history.applyStaticTexts((items) => items.map((item) => item.id === id ? { ...item, text } : item));
+  const updateDocumentTextBounds = (id: string, bbox: [number, number, number, number]) => history.applyStaticTexts((items) => items.map((item) => item.id === id ? { ...item, bbox } : item));
+  const addDocumentText = (item: { text: string; x: number; y: number; font_family: string; font_style: string; font_size: number; font_color: string; pdf_font: string }) => {
+    const id = `p${page}_custom_text_${Date.now()}`;
+    const width = Math.max(40, item.text.length * item.font_size * 0.55);
+    const nextItem: DocumentText = {
+      id,
+      page_no: page,
+      text: item.text,
+      original_text: item.text,
+      bbox: [item.x, item.y, Math.min(612, item.x + width), Math.min(792, item.y + item.font_size * 1.3)],
+      font_size: item.font_size,
+      font_family: item.font_family,
+      font_style: item.font_style,
+      font_color: item.font_color,
+      pdf_font: item.pdf_font,
+    };
+    history.applyStaticTexts((items) => [...items, nextItem]);
+    setSelectedTextId(id);
+    notify(`Text line added to page ${page}. Save to apply it to the PDF.`, 'success');
+  };
+  const addDocumentShape = (shape: { kind: 'line' | 'rect'; x: number; y: number; width: number; height: number; stroke_width: number; color: string; fill_color?: string; label: string }) => {
+    const id = `p${page}_custom_shape_${Date.now()}`;
+    const nextItem: DocumentText = {
+      id,
+      page_no: page,
+      text: shape.label,
+      original_text: shape.label,
+      bbox: [shape.x, shape.y, Math.min(612, shape.x + shape.width), Math.min(792, shape.y + shape.height)],
+      font_size: 8,
+      font_color: shape.color,
+      kind: shape.kind,
+      stroke_width: shape.stroke_width,
+      fill_color: shape.fill_color,
+    };
+    history.applyStaticTexts((items) => [...items, nextItem]);
+    setSelectedTextId(id);
+    notify(`${shape.label} added to page ${page}. Save changes to draw it onto the PDF.`, 'success');
+  };
   const locateDocumentText = (item: DocumentText) => { setPage(item.page_no); setLayout('single'); setMode('clean'); setSelectedKey(null); setSelectedTextId(item.id); };
   const selectDocumentText = (id: string | null) => {
     setSelectedTextId(id);
@@ -306,12 +407,12 @@ export default function App() {
     {!document ? <StartScreen onSample={() => void loadSample()} loading={loading} onFile={(file) => void upload(file)} /> : <main key={document.session_id} className="editor-main workspace-arrival">
       <EditorToolbar filename={document.filename} fieldCount={history.fields.length} pageCount={document.page_count} dirty={history.dirty} saving={saving} canUndo={history.canUndo} canRedo={history.canRedo} onUndo={history.undo} onRedo={history.redo} onSave={() => void save()} />
       <div className="workspace" inert={saving || loading || downloading} aria-busy={saving}>
-        <PdfCanvas pages={document.pages_previews_base64} stampPages={stampBasePages} filledPages={filledPages} fields={history.fields} staticTexts={history.staticTexts} stamps={history.stamps} page={page} mode={mode} layout={layout} selectedKey={selectedKey} selectedTextId={selectedTextId} selectedStampId={selectedStampId} contentEditing={tab === 'fields' && fieldView === 'content'} stampEditing={tab === 'stamp'} onPage={setPage} onMode={setMode} onLayout={setLayout} onSelect={setSelectedKey} onSelectText={selectDocumentText} onSelectStamp={setSelectedStampId} onBounds={(index, bbox) => updateField(index, { bbox, width: bbox[2] - bbox[0], height: bbox[3] - bbox[1] })} onStampBounds={updateStampBounds} />
-        <ControlPanel tab={tab} onTab={changeTab} sessionId={document.session_id} fields={history.fields} staticTexts={history.staticTexts} stamps={history.stamps} stampAssets={customStampAssets} selectedKey={selectedKey} selectedTextId={selectedTextId} selectedStampId={selectedStampId} page={page} schema={document.signzy_schema} sampleData={document.sample_data} onSelect={(field) => { setPage(field.page_no); setLayout('single'); setMode('edit'); setSelectedTextId(null); setSelectedKey(field.key); }} onDelete={deleteField} onDuplicate={duplicateField} onUpdate={updateField} onAdd={addField} onFixDuplicates={fixDuplicates} onLocateText={locateDocumentText} onUpdateText={updateDocumentText} onFieldViewChange={(view) => { setFieldView(view); setMode(view === 'content' ? 'clean' : 'edit'); setSelectedKey(null); setSelectedTextId(null); }} onUploadStamp={(asset) => setCustomStampAssets((items) => [...items, asset])} onAddStamp={addStamp} onSelectStamp={(id) => { const stamp = history.stamps.find((item) => item.id === id); if (stamp) setPage(stamp.page_no); setSelectedStampId(id); }} onDeleteStamp={deleteStamp} onBeforeServerAction={() => save(true)} onPreview={(pages) => { setFilledPages(pages); setMode('filled'); }} onDownload={(kind) => void download(kind)} notify={notify} />
+        <PdfCanvas pages={document.pages_previews_base64} stampPages={stampBasePages} filledPages={filledPages} fields={history.fields} staticTexts={history.staticTexts} stamps={history.stamps} page={page} mode={mode} layout={layout} selectedKey={selectedKey} selectedTextId={selectedTextId} selectedStampId={selectedStampId} contentEditing={tab === 'fields' && fieldView === 'content'} stampEditing={tab === 'stamp'} onPage={setPage} onMode={setMode} onLayout={setLayout} onSelect={setSelectedKey} onSelectText={selectDocumentText} onSelectStamp={setSelectedStampId} onBounds={(index, bbox) => updateField(index, { bbox, width: bbox[2] - bbox[0], height: bbox[3] - bbox[1] })} onTextBounds={updateDocumentTextBounds} onStampBounds={updateStampBounds} />
+        <ControlPanel tab={tab} onTab={changeTab} sessionId={document.session_id} fields={history.fields} staticTexts={history.staticTexts} stamps={history.stamps} stampAssets={customStampAssets} selectedKey={selectedKey} selectedTextId={selectedTextId} selectedStampId={selectedStampId} page={page} schema={document.signzy_schema} sampleData={document.sample_data} onSelect={(field) => { setPage(field.page_no); setLayout('single'); setMode('edit'); setSelectedTextId(null); setSelectedKey(field.key); }} onDelete={deleteField} onDuplicate={duplicateField} onSplit={splitField} onRepeat={repeatField} onUpdate={updateField} onAdd={addField} onFixDuplicates={fixDuplicates} onLocateText={locateDocumentText} onUpdateText={updateDocumentText} onAddText={addDocumentText} onAddShape={addDocumentShape} onFieldViewChange={(view) => { setFieldView(view); setMode(view === 'content' ? 'clean' : 'edit'); setSelectedKey(null); setSelectedTextId(null); }} onUploadStamp={(asset) => setCustomStampAssets((items) => [...items, asset])} onAddStamp={addStamp} onSelectStamp={(id) => { const stamp = history.stamps.find((item) => item.id === id); if (stamp) setPage(stamp.page_no); setSelectedStampId(id); }} onDeleteStamp={deleteStamp} onBeforeServerAction={() => save(true)} onPreview={(pages) => { setFilledPages(pages); setMode('filled'); }} onDownload={(kind) => void download(kind)} notify={notify} />
       </div>
     </main>}
-    {(loading || downloading) && <OperationLoader label={operationLabel} downloading={downloading}/>}
-    <ActionEffects flash={flash}/>
+    {(loading || downloading) && <OperationLoader label={operationLabel} downloading={downloading} />}
+    <ActionEffects flash={flash} />
     <div className="toast-stack" role="status" aria-live="polite">{toasts.map((toast) => <div key={toast.id} className={`toast ${toast.kind}`}>{toast.message}</div>)}</div>
   </div>;
 }
